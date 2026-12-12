@@ -64,3 +64,13 @@ Creates new GObject.Value of specified type, optionally assigns a Lua value to i
 	- `target` is a Lua function or anything else that is Lua-callable.
 
 Creates a new GClosure instance wrapping the given Lua callable. When the closure is emitted, the `target` callable is invoked, getting GObject.Value instances as arguments, and expecting a single GObject.Value to be returned.
+
+### Custom signals
+
+- `repotype._signal`
+
+Table available on derived classes, mapping signal names to positional definitions of the form `{ flags, return_type, param_types }`. Definitions are compiled and registered with `g_signal_newv()` during class initialization. Signal names are canonicalized from underscores to dashes, and the default handler is looked up dynamically as `do_<name>` with dashes translated back to underscores.
+
+- `core.signal_new(name, itype, flags, class_closure, return_type, param_types)`
+
+Native helper wrapping `g_signal_newv()`, which is not introspectable. It accepts LuaGObject type forms and a `GObject.Closure`, and returns the numeric signal ID.

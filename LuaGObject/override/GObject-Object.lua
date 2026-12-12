@@ -2,12 +2,13 @@
 -- Copyright (c) 2010-2014 Pavel Holejsovsky
 -- Licensed under the MIT license: http://www.opensource.org/licenses/mit-license.php
 
-local pairs, select, setmetatable, error, type
-	= pairs, select, setmetatable, error, type
+local pairs, select, setmetatable, error, type, rawget, rawset, next
+	= pairs, select, setmetatable, error, type, rawget, rawset, next
 
 local core = require 'LuaGObject.core'
 local gi = core.gi
 local repo = core.repo
+local class = require 'LuaGObject.class'
 local ffi = require 'LuaGObject.ffi'
 local ti = ffi.types
 
@@ -53,6 +54,26 @@ function Object:_construct(gtype, param, owns)
 	if not Type.is_a(gtype, self._gtype) then
 		error(("`%s' is not subtype of `%s'"):format(
 			Type.name(gtype), self._name), 3)
+	end
+
+	-- Validate custom signals before the class initialization callback
+	-- runs, so that errors are propagated to the caller instead of
+	-- being reported as warnings from inside the callback.
+	local signals = rawget(self, '_signal')
+	if signals and rawget(self, '_override')
+		and not rawget(self, '_signal_validated') then
+		if type(signals) ~= 'table' then
+			error(("%s: `_signal' must be a table")
+				:format(self._name), 0)
+		end
+		if next(signals) then
+			for name in pairs(signals) do
+				-- Use the class' own GType, not the possibly
+				-- more derived type of a wrapped instance.
+				class.get_signal_info(self, name)
+			end
+			rawset(self, '_signal_validated', true)
+		end
 	end
 
 	-- In 'wrap' mode, just return the created object.
@@ -275,7 +296,113 @@ end
 local quark_from_string = repo.GLib.quark_from_string
 local signal_lookup = repo.GObject.signal_lookup
 local signal_connect_closure_by_id = repo.GObject.signal_connect_closure_by_id
-local signal_emitv = repo.GObject.signal_emitv
+-- g_signal_emitv()'s return_value argument is annotated as transfer-full,
+-- which makes the generic marshaller try to steal ownership from the Lua
+-- GValue proxy.  The function only writes into the value, so use a wrapper
+-- with borrowed (transfer-none) marshalling instead.
+local signal_emitv = core.callable.new {
+	addr = gi.GObject.resolve.g_signal_emitv,
+	name = 'GObject.signal_emitv',
+	ret = ti.void,
+	gi.GObject.signal_emitv.args[1].typeinfo,
+	gi.GObject.signal_emitv.args[2].typeinfo,
+	gi.GObject.signal_emitv.args[3].typeinfo,
+	{ dir = 'in', [1] = Value },
+}
+
+-- Looks up a user-defined default signal handler (`do_<name>`) on the
+-- class of the given instance, walking the chain of derived classes.
+-- Only plain class members are considered, so that virtual method
+-- overrides stored in the `_override' tables are not mistaken for
+-- signal handlers.
+local function find_default_handler(repotype, name)
+	while repotype do
+		local handler = rawget(repotype, name)
+		if handler then return handler end
+		repotype = rawget(repotype, '_parent')
+	end
+end
+
+-- Installs signals declared through the `_signal' table of a derived
+-- class.  Called by the class initialization routine before user
+-- `_class_init' is invoked.
+function class.install_signals(repotype, class_struct)
+	local signals = rawget(repotype, '_signal')
+	if not signals then return end
+	if type(signals) ~= 'table' then
+		error(("%s: `_signal' must be a table"):format(repotype._name), 0)
+	end
+	if not next(signals) then return end
+
+	local itype = class_struct.g_type
+	if not itype then
+		error(("%s: cannot determine GType for signal installation")
+			:format(repotype._name), 0)
+	end
+
+	-- Validate signal names and reject definitions which differ only by
+	-- dash/underscore spelling before compiling anything.
+	local seen = {}
+	for raw_name in pairs(signals) do
+		if type(raw_name) ~= 'string' then
+			error(("%s: signal names must be strings, got %s")
+				:format(repotype._name, type(raw_name)), 0)
+		end
+		local name = raw_name:gsub('_', '-')
+		if seen[name] then
+			error(("%s: signal `%s' is defined more than once")
+				:format(repotype._name, name), 0)
+		end
+		seen[name] = true
+	end
+
+	for raw_name in pairs(signals) do
+		local info = class.get_signal_info(repotype, raw_name, itype)
+		if not info then
+			error(("%s: invalid signal definition `%s'")
+				:format(repotype._name, raw_name), 0)
+		end
+
+		if signal_lookup(info.name, itype) ~= 0 then
+			error(("%s: signal `%s' is already defined")
+				:format(repotype._name, info.name), 0)
+		end
+
+		-- Default handler dispatches to do_<signal-name>, with
+		-- dashes translated to underscores.  When no such handler
+		-- exists, the class closure leaves the return value
+		-- untouched, just like an absent default handler in PyGObject.
+		local handler_name = 'do_' .. info.name:gsub('%-', '_')
+		local no_return = {}
+		local class_info = setmetatable(
+			{ no_return = no_return }, { __index = info })
+		local closure = Closure(function(instance, ...)
+			local instance_repo = core.object.query(instance, 'repo')
+			local handler = find_default_handler(
+				instance_repo, handler_name)
+			if handler then
+				return handler(instance, ...)
+			end
+			return no_return
+		end, class_info)
+
+		-- Keep the closure alive for as long as the class exists.
+		repotype._guard['_signal_' .. info.name] = closure
+
+		local signal_id = core.signal_new(info.name, itype,
+			info.signal_flags, closure, info.return_type,
+			info.param_types)
+		local ids = rawget(repotype, '_signal_id')
+		if not ids then
+			ids = {}
+			rawset(repotype, '_signal_id', ids)
+		end
+		ids[info.name] = signal_id
+	end
+
+	rawset(repotype, '_signal_validated', true)
+end
+
 -- Connects signal to specified object instance.
 local function connect_signal(obj, gtype, name, closure, detail, after)
 	return signal_connect_closure_by_id(

@@ -267,9 +267,8 @@ local function Console()
 
 	-- Intercept assorted keys in order to implement history
 	-- navigation.  Ideally, this should be implemented using
-	-- Gtk.BindingKey mechanism, but LuaGObject still lacks possibility to
-	-- derive classes and install new signals, which is needed in order
-	-- to implement this.
+	-- Gtk.BindingKey mechanism, but that would need additional signal
+	-- plumbing which is unnecessary for this sample.
 	local keytable = {
 		[Gdk.KEY_Return] = actions.execute,
 		[Gdk.KEY_Up] = actions.up,
