@@ -192,7 +192,13 @@ Emitting an existing signal is usually only necessary in the implementation of a
 
 	window:on_destroy()
 
-Note that if a signal is not introspectable, it cannot be manually emitted from Lua code.
+Note that if a signal is not introspectable, it cannot be manually emitted from Lua code. Signals installed by a subclass through its `_signal` table (see [Defining Signals](#385-defining-signals)) are always visible and can be emitted in this way.
+
+To emit a signal with a detail, call `emit` on the signal entity and pass the detail as the first argument, followed by the signal's own parameters:
+
+	window.on_notify:emit("is-active", pspec)
+
+The plain call form (`window:on_notify(pspec)`) always emits without a detail, so handlers connected to a specific detail are not invoked. The signal must have been defined with the `DETAILED` flag for details to be accepted.
 
 ### 3.5. Dynamic Typing of GObjects
 
@@ -329,7 +335,7 @@ To install new properties on a derived class, assign new instances of `GObject.P
 
 Notice that as with all other classes, the dash (`-`) in the property's name is mapped to an underscore when accessing it in Lua. As the prior convention is to use dashes in property names, it is recommended to do so in your custom properties as well.
 
-# 3.8.4. Custom Getters and Setters
+### 3.8.4. Custom Getters and Setters
 
 It is possible to specify custom getter and setter methods by assigning to the class' `_property_get` and `_property_set` tables. By default, the value of a new property is mirrored to an instances's `priv` table, allowing for direct access from Lua without invoking a getter or setter. See this example of assigning a custom setter for `my-label`:
 
@@ -349,6 +355,36 @@ It is possible to specify custom getter and setter methods by assigning to the c
 	print(widget.priv.my_label)
 
 As noted before, LuaGObject automatically maps the dash to an underscore when accessing a property, and that includes defining custom getters or setters as well as direct access through `priv`.
+
+### 3.8.5. Defining Signals
+
+New signals can be installed on a derived class by assigning a definition to the class' `_signal` table. The definition is a positional tuple with exactly three elements, mirroring the `__gsignals__` tuple used by PyGObject:
+
+	MyApp.MyWidget._signal["my-signal"] = {
+		{ "RUN_FIRST" },          -- flags (use {} for no flags)
+		GObject.Type.BOOLEAN,     -- return type (use nil for void)
+		{ GObject.Type.INT },     -- parameter types (use {} for none)
+	}
+
+The first element must always be a table containing the names of the desired `GObject.SignalFlags` members. An empty table explicitly means no flags; it does not mean `RUN_FIRST`. The second element is the return type, or `nil` (equivalently, `GObject.Type.NONE`) for a signal returning nothing. The third element must always be a table of parameter types, even when the signal has no parameters. Only these three positional elements are accepted; named fields (including PyGObject's `accumulator` and `accu_data`) are rejected.
+
+Signal names may be written with either dashes or underscores. As with introspected signals, dashes are used in the GLib signal name and underscores are used when accessing the signal from Lua. The example above is therefore accessed as `widget.on_my_signal`.
+
+The default handler is implemented by defining a method named `do_` followed by the signal name, with dashes translated to underscores. It runs in the emission stage selected by the flags, so `RUN_FIRST` or `RUN_LAST` should normally be included. For example, the default handler for the signal above is:
+
+	function MyApp.MyWidget:do_my_signal(value)
+		print("my-signal emitted with", value)
+		return true
+	end
+
+If no `do_` method is defined, the default class handler leaves the return value untouched, so a signal with a return type yields the value set by the last handler that provided one (or zero if there is none). As with properties, signals must be defined before the first instance of the subclass is created. Signals are inherited by subclasses, which may also override the `do_` method. Signals can be emitted and connected to in the same way as introspected signals:
+
+	local widget = MyApp.MyWidget()
+	widget.on_my_signal = function(self, value)
+		print("handling my-signal with", value)
+		return true
+	end
+	widget:on_my_signal(42)
 
 ## 4. Structures and Unions
 

@@ -254,6 +254,67 @@ core_gtype(lua_State *L)
 	return 1;
 }
 
+/* Registers a new signal on the given GType.  g_signal_newv() is not
+introspectable, hence this native helper.  Lua prototype:
+signal_id = core.signal_new(name, itype, flags, class_closure,
+                            return_type, param_types) */
+static int
+core_signal_new(lua_State *L)
+{
+	const gchar *signal_name = luaL_checkstring(L, 1);
+	GType itype = lua_gobject_type_get_gtype(L, 2);
+	GSignalFlags signal_flags;
+	GClosure *class_closure = NULL;
+	GType return_type = G_TYPE_NONE;
+	GType *param_types;
+	guint n_params, i, signal_id;
+
+	if (!itype)
+		return luaL_argerror(L, 2, "valid GType expected");
+
+	signal_flags = (GSignalFlags) luaL_checkinteger(L, 3);
+
+	/* Extract the class closure. */
+	lua_gobject_type_get_repotype(L, G_TYPE_CLOSURE, NULL);
+	lua_gobject_record_2c(L, 4, &class_closure, FALSE, FALSE, FALSE, FALSE);
+
+	/* A nil return type means G_TYPE_NONE (void). */
+	if (!lua_isnoneornil(L, 5)) {
+		return_type = lua_gobject_type_get_gtype(L, 5);
+		if (!return_type)
+			return luaL_argerror(L, 5, "valid GType expected");
+	}
+
+	/* Collect parameter types. */
+	luaL_checktype(L, 6, LUA_TTABLE);
+	n_params = (guint) lua_objlen(L, 6);
+	if (n_params > 255)
+		return luaL_error(L, "too many signal parameters (%u, at most 255)",
+			n_params);
+	param_types = g_new(GType, n_params > 0 ? n_params : 1);
+	for (i = 0; i < n_params; i++) {
+		lua_rawgeti(L, 6, i + 1);
+		param_types[i] = lua_gobject_type_get_gtype(L, -1);
+		lua_pop(L, 1);
+		if (!param_types[i]) {
+			g_free(param_types);
+			return luaL_error(L,
+				"invalid GType for signal parameter %u", i + 1);
+		}
+	}
+
+	signal_id = g_signal_newv(signal_name, itype, signal_flags,
+		class_closure, NULL, NULL, NULL, return_type, n_params,
+		param_types);
+	g_free(param_types);
+
+	if (signal_id == 0)
+		return luaL_error(L, "failed to create signal `%s'", signal_name);
+
+	lua_pushinteger(L, (lua_Integer) signal_id);
+	return 1;
+}
+
 /* Converts either GType or gi.info into repotype table. */
 static int
 core_repotype(lua_State *L)
@@ -563,6 +624,7 @@ static int core_downcase(lua_State *L)
 static const struct luaL_Reg lua_gobject_reg[] = {
 	{ "log",	core_log },
 	{ "gtype", core_gtype },
+	{ "signal_new", core_signal_new },
 	{ "repotype", core_repotype },
 	{ "constant", core_constant },
 	{ "yield", core_yield },

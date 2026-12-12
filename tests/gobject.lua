@@ -371,3 +371,145 @@ function gobject.manual_signal_connect()
 	der.str = "test"
 	check(notified)
 end
+
+function gobject.subclass_signal_define()
+	local GObject = LuaGObject.GObject
+	local Derived = GObject.Object:derive("LgiTestDerivedSignal1")
+	Derived._signal["custom-signal"] = {
+		{ "RUN_FIRST" }, nil,
+		{ GObject.Type.STRING, GObject.Type.BOOLEAN },
+	}
+	local handled
+	function Derived:do_custom_signal(str, flag)
+		handled = { str, flag }
+	end
+	local der = Derived()
+	local id = GObject.signal_lookup("custom-signal", Derived)
+	check(id ~= 0)
+	local query = GObject.signal_query(id)
+	check(query.signal_name == "custom-signal")
+	check(query.n_params == 2)
+	check(query.param_types[1] == GObject.Type.name(GObject.Type.STRING))
+	check(query.param_types[2] == GObject.Type.name(GObject.Type.BOOLEAN))
+	local connected
+	der.on_custom_signal = function(self, str, flag)
+		connected = { self, str, flag }
+	end
+	der:on_custom_signal("hello", true)
+	check(handled[1] == "hello" and handled[2] == true)
+	check(connected[1] == der)
+	check(connected[2] == "hello" and connected[3] == true)
+end
+
+function gobject.subclass_signal_return()
+	local GObject = LuaGObject.GObject
+	local Derived = GObject.Object:derive("LgiTestDerivedSignal2")
+	Derived._signal.detailed_signal = {
+		{ "RUN_LAST", "DETAILED" }, GObject.Type.INT, { GObject.Type.INT },
+	}
+	function Derived:do_detailed_signal(value)
+		return value + 1
+	end
+	local der = Derived()
+	local got
+	der.on_detailed_signal["detail-one"] = function(self, value)
+		got = value
+		return value + 2
+	end
+	-- Emitting with a detail requires the signal entity's :emit();
+	-- the plain call form always emits with detail 0.
+	local ret = der.on_detailed_signal:emit("detail-one", 40)
+	check(got == 40)
+	-- RUN_LAST means the do_ method runs after the connected handler,
+	-- so its return value wins.
+	check(ret == 41)
+end
+
+function gobject.subclass_signal_default_return()
+	local GObject = LuaGObject.GObject
+	local Derived = GObject.Object:derive("LgiTestDerivedSignal4")
+	Derived._signal.default_signal = {
+		{ "RUN_FIRST" }, GObject.Type.BOOLEAN, {},
+	}
+	Derived._signal.void_signal = { {}, nil, {} }
+	Derived._signal.none_signal = { {}, GObject.Type.NONE, {} }
+	local der = Derived()
+	-- A missing do_ method leaves the zero-initialized return value
+	-- untouched, and void signals can be emitted without any handler.
+	check(der:on_default_signal() == false)
+	der:on_void_signal()
+	der:on_none_signal()
+	local query = GObject.signal_query(
+		GObject.signal_lookup("void_signal", Derived))
+	check(query.return_type == GObject.Type.name(GObject.Type.NONE))
+end
+
+function gobject.subclass_signal_run_last_default()
+	local GObject = LuaGObject.GObject
+	local Derived = GObject.Object:derive("LgiTestDerivedSignal5")
+	Derived._signal.run_last_signal = {
+		{ "RUN_LAST" }, GObject.Type.INT, {},
+	}
+	local der = Derived()
+	der.on_run_last_signal = function() return 7 end
+	-- With no do_ method, the class closure must not overwrite the
+	-- value returned by the connected handler.
+	check(der:on_run_last_signal() == 7)
+end
+
+function gobject.subclass_signal_inherit()
+	local GObject = LuaGObject.GObject
+	local Derived = GObject.Object:derive("LgiTestDerivedSignal3")
+	Derived._signal.inherited_signal = {
+		{ "RUN_FIRST" }, nil, { GObject.Type.INT },
+	}
+	local parent_handled, child_handled
+	function Derived:do_inherited_signal(value)
+		parent_handled = value
+	end
+	local Child = Derived:derive("LgiTestDerivedSignal3Child")
+	function Child:do_inherited_signal(value)
+		child_handled = value
+	end
+	local child = Child()
+	local got
+	child.on_inherited_signal = function(self, value)
+		got = value
+	end
+	child:on_inherited_signal(5)
+	check(got == 5)
+	check(child_handled == 5)
+	check(parent_handled == nil)
+end
+
+function gobject.subclass_signal_invalid()
+	local GObject = LuaGObject.GObject
+	local Derived = GObject.Object:derive("LgiTestDerivedSignalInvalid")
+	local function expect_error(spec, pattern)
+		Derived._signal["bad-signal"] = spec
+		local ok, err = pcall(function() return Derived.on_bad_signal end)
+		check(not ok, "expected signal definition to be rejected")
+		check(tostring(err):match(pattern), tostring(err))
+	end
+	expect_error("not a table", "definition must be a table")
+	expect_error({ "RUN_FIRST", nil, {} }, "flags must be a table")
+	expect_error({ { "BOGUS" }, nil, {} }, "unknown GObject.SignalFlags")
+	expect_error({ { "RUN_FIRST" }, "not-a-real-type", {} },
+		"invalid type in slot 2")
+	expect_error({ { "RUN_FIRST" }, nil, nil },
+		"parameter types must be a table")
+	expect_error({ { "RUN_FIRST" }, nil, GObject.Type.INT },
+		"parameter types must be a table")
+	expect_error({ { "RUN_FIRST" }, nil, { "not-a-real-type" } },
+		"invalid type in slot 3")
+	expect_error({ { "RUN_FIRST" }, nil, {}, accumulator = function() end },
+		"unexpected field")
+
+	-- Invalid definitions must also be reported when the first
+	-- instance is created, before the class initialization callback
+	-- swallows the error.
+	Derived._signal["bad-signal"] = { { "RUN_FIRST" }, nil, nil }
+	local ok, err = pcall(function() return Derived() end)
+	check(not ok, "expected invalid signal to be rejected on construction")
+	check(tostring(err):match("parameter types must be a table"), tostring(err))
+end

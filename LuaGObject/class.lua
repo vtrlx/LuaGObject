@@ -4,10 +4,10 @@
 --  Licensed under the MIT license:
 --  http://www.opensource.org/licenses/mit-license.php
 
-local type, tostring, rawget, rawset, pairs, select,
-	getmetatable, setmetatable, error, assert
-		= type, tostring, rawget, rawset, pairs, select,
-			getmetatable, setmetatable, error, assert
+local type, tostring, rawget, rawset, pairs, select, ipairs,
+	getmetatable, setmetatable, error, assert, pcall
+		= type, tostring, rawget, rawset, pairs, select, ipairs,
+			getmetatable, setmetatable, error, assert, pcall
 local string = require 'string'
 
 local core = require 'LuaGObject.core'
@@ -65,6 +65,190 @@ end
 
 local function load_signal_name_reverse(name)
 	return 'on_' .. name:gsub('%-', '_')
+end
+
+-- Signal names are canonicalized by GLib by replacing underscores with
+-- dashes.  Use the same rule for signals defined on derived classes.
+local function canonical_signal_name(name)
+	return (name:gsub('_', '-'))
+end
+
+-- Cached GType of G_TYPE_INVALID, used for validating resolved types.
+local invalid_gtype = core.gtype(nil)
+local type_none_gtype
+
+local function get_type_none_gtype()
+	if not type_none_gtype then
+		type_none_gtype = core.gtype('void')
+	end
+	return type_none_gtype
+end
+
+-- SignalFlags enum table, loaded lazily to avoid forcing the GObject
+-- overrides while this module is being bootstrapped.
+local signal_flags_type
+
+local function get_signal_flags_type()
+	if not signal_flags_type then
+		signal_flags_type = core.repo.GObject.SignalFlags
+	end
+	return signal_flags_type
+end
+
+local function resolve_signal_type(repotype, name, value, slot)
+	local ok, gtype = pcall(core.gtype, value)
+	if not ok or gtype == invalid_gtype then
+		error(("%s: signal `%s': invalid type in slot %d")
+			:format(repotype._name or '<unknown>', name, slot), 0)
+	end
+	return gtype
+end
+
+-- Validates and compiles signal definition for a derived class.  The
+-- definition is a positional tuple { flags, return_type, param_types }.
+local function compile_signal_info(repotype, raw_name, itype)
+	if type(raw_name) ~= 'string' then
+		error(("%s: signal names must be strings")
+			:format(repotype._name or '<unknown>'), 0)
+	end
+	local name = canonical_signal_name(raw_name)
+	local signals = rawget(repotype, '_signal')
+	if signals and type(signals) ~= 'table' then
+		error(("%s: `_signal' must be a table")
+			:format(repotype._name or '<unknown>'), 0)
+	end
+	local spec = signals and (signals[raw_name] or signals[name]
+		or signals[name:gsub('%-', '_')])
+	if not spec then return nil end
+	if not name:match('^[A-Za-z][A-Za-z0-9%-]*$') then
+		error(("%s: invalid signal name `%s'")
+			:format(repotype._name or '<unknown>', tostring(name)), 0)
+	end
+
+	local cache = rawget(repotype, '_signal_info')
+	local cached = cache and cache[name]
+	if cached and cached._spec == spec then return cached end
+	local installed = rawget(repotype, '_signal_id')
+	if installed and installed[name] then
+		error(("%s: signal `%s' is already installed and cannot be redefined")
+			:format(repotype._name or '<unknown>', name), 0)
+	end
+
+	if type(spec) ~= 'table' then
+		error(("%s: signal `%s': definition must be a table { flags, return_type, param_types }")
+			:format(repotype._name or '<unknown>', name), 0)
+	end
+
+	-- Only the three positional slots are allowed.
+	for key in pairs(spec) do
+		if type(key) ~= 'number' or key % 1 ~= 0 or key < 1 or key > 3 then
+			error(("%s: signal `%s': unexpected field `%s'; definition must be { flags, return_type, param_types }")
+				:format(repotype._name or '<unknown>', name, tostring(key)), 0)
+		end
+	end
+
+	-- Slot 1: flags, always an array of flag names.
+	local flags_spec = spec[1]
+	if type(flags_spec) ~= 'table' then
+		error(("%s: signal `%s': flags must be a table of GObject.SignalFlags names (use {} for no flags)")
+			:format(repotype._name or '<unknown>', name), 0)
+	end
+	for key in pairs(flags_spec) do
+		if type(key) ~= 'number' or key % 1 ~= 0 or key < 1 then
+			error(("%s: signal `%s': flags must be an array of GObject.SignalFlags names")
+				:format(repotype._name or '<unknown>', name), 0)
+		end
+	end
+	local flags = 0
+	local signal_flags = get_signal_flags_type()
+	for i = 1, #flags_spec do
+		local flag = flags_spec[i]
+		if type(flag) ~= 'string' then
+			error(("%s: signal `%s': flag %d must be a string")
+				:format(repotype._name or '<unknown>', name, i), 0)
+		end
+		local value = signal_flags[flag]
+		if type(value) ~= 'number' then
+			error(("%s: signal `%s': unknown GObject.SignalFlags member `%s'")
+				:format(repotype._name or '<unknown>', name, flag), 0)
+		end
+		flags = core.bor(flags, value)
+	end
+
+	-- Build flags table in the same shape as introspected signal info.
+	local flags_info = {}
+	for _, flag in ipairs {
+		{ 'RUN_FIRST', 'run_first' },
+		{ 'RUN_LAST', 'run_last' },
+		{ 'RUN_CLEANUP', 'run_cleanup' },
+		{ 'NO_RECURSE', 'no_recurse' },
+		{ 'DETAILED', 'detailed' },
+		{ 'ACTION', 'action' },
+		{ 'NO_HOOKS', 'no_hooks' },
+	} do
+		local value = signal_flags[flag[1]]
+		if value and core.band(flags, value) ~= 0 then
+			flags_info[flag[2]] = true
+		end
+	end
+
+	-- Slot 2: return type, nil means void.
+	local return_type
+	if spec[2] ~= nil then
+		return_type = resolve_signal_type(repotype, name, spec[2], 2)
+		if return_type == get_type_none_gtype() then
+			return_type = nil
+		end
+	end
+
+	-- Slot 3: parameter types, always an array (possibly empty).
+	local params_spec = spec[3]
+	if type(params_spec) ~= 'table' then
+		error(("%s: signal `%s': parameter types must be a table (use {} for no parameters)")
+			:format(repotype._name or '<unknown>', name), 0)
+	end
+	for key in pairs(params_spec) do
+		if type(key) ~= 'number' or key % 1 ~= 0 or key < 1 then
+			error(("%s: signal `%s': parameter types must be an array")
+				:format(repotype._name or '<unknown>', name), 0)
+		end
+	end
+	local param_types, args = {}, {}
+	for i = 1, #params_spec do
+		param_types[i] = resolve_signal_type(
+			repotype, name, params_spec[i], 3)
+		if param_types[i] == get_type_none_gtype() then
+			error(("%s: signal `%s': parameter %d cannot be void")
+				:format(repotype._name or '<unknown>', name, i), 0)
+		end
+		args[i] = { direction = 'in', gtype = param_types[i] }
+	end
+
+	itype = itype or rawget(repotype, '_gtype')
+	local info = {
+		name = name,
+		is_signal = true,
+		is_custom_signal = true,
+		flags = flags_info,
+		container = { gtype = itype },
+		args = args,
+		return_type = return_type,
+		signal_flags = flags,
+		param_types = param_types,
+		_spec = spec,
+	}
+
+	if not cache then
+		cache = {}
+		rawset(repotype, '_signal_info', cache)
+	end
+	cache[name] = info
+	return info
+end
+
+-- Looks up a signal definition on a derived class by its canonical name.
+function class.get_signal_info(repotype, name, itype)
+	return compile_signal_info(repotype, name, itype)
 end
 
 local function load_vfunc_name(name)
@@ -137,6 +321,16 @@ function class.class_mt:_element(instance, symbol)
 	-- Check default implementation.
 	local element, category = component.mt._element(self, instance, symbol)
 	if element then return element, category end
+
+	-- Check signals declared on this class through the `_signal' table.
+	if type(symbol) == 'string' then
+		local on_name = symbol:match('^on_(.+)$')
+		if on_name then
+			local info = class.get_signal_info(self,
+				canonical_signal_name(on_name))
+			if info then return info, '_signal' end
+		end
+	end
 
 	-- Check parent and all implemented interfaces.
 	local parent = rawget(self, '_parent')
@@ -287,6 +481,7 @@ function class.class_mt:derive(typename, ifaces)
 			_parent = self, _override = {}, _guard = {}, _implements = {},
 			_property = {}, _element = class.derived_mt._element,
 			_property_get = {}, _property_set = {},
+			_signal = {},
 			_class = self._class, _name = typename,
 		},
 		class.derived_mt)
@@ -302,6 +497,12 @@ function class.class_mt:derive(typename, ifaces)
 			if type(addr) == 'userdata' then
 				class_struct[name] = addr
 			end
+		end
+
+		-- Allow the type to install class-specific machinery (for
+		-- example, custom GObject signals).
+		if class.install_signals then
+			class.install_signals(new_class, class_struct)
 		end
 
 		-- If type specified _class_init method, invoke it.

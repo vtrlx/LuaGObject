@@ -28,6 +28,9 @@ CallInfo.__index = CallInfo
 
 -- Compile callable_info into table which allows fast marshalling
 function CallInfo.new(callable_info, to_lua)
+   if callable_info.is_custom_signal then
+      return CallInfo.new_custom_signal(callable_info, to_lua)
+   end
    local self = setmetatable(
       { has_self = (callable_info.is_signal or callable_info.is_virtual) },
       CallInfo)
@@ -131,6 +134,37 @@ function CallInfo.new(callable_info, to_lua)
    return self
 end
 
+-- Compile signal definition based on plain GTYPEs (used for signals
+-- declared in Lua through the `_signal' table).
+function CallInfo.new_custom_signal(signal_info, to_lua)
+   local self = setmetatable({ has_self = true }, CallInfo)
+   self.no_return = signal_info.no_return
+
+   -- Fill in 'self' argument.
+   local gtype = signal_info.container.gtype
+   self[1] = { dir = 'in', gtype = gtype,
+	       [to_lua and 'to_lua' or 'to_value']
+	       = Value.find_marshaller(gtype) }
+
+   -- Go through signal parameters.  All of them are plain input
+   -- values passed by value.
+   for i = 1, #signal_info.args do
+      local arg = signal_info.args[i]
+      local cell = { dir = 'in', gtype = arg.gtype }
+      cell[to_lua and 'to_lua' or 'to_value'] =
+	 Value.find_marshaller(arg.gtype)
+      self[i + 1] = cell
+   end
+
+   -- Prepare retval marshalling.
+   if signal_info.return_type then
+      local marshaller = Value.find_marshaller(signal_info.return_type)
+      self.ret = { dir = 'out', gtype = signal_info.return_type,
+		   to_value = marshaller, to_lua = marshaller }
+   end
+   return self
+end
+
 -- Marshal single call_info cell (either input or output).
 local function marshal_cell(
       call_info, cell, direction, args, argc,
@@ -190,8 +224,11 @@ function CallInfo:get_closure_marshaller(target)
       argc = 0
       marshalling_params.keepalive = {}
 
-      -- Marshall the return value.
-      if self.ret and retval then
+      -- Marshall the return value, unless the target explicitly asks
+      -- us to leave it untouched (used by unimplemented default signal
+      -- handlers).
+      if self.ret and retval and
+	 (not self.no_return or args[1] ~= self.no_return) then
 	 argc = marshal_cell(
 	    self, self.ret, 'to_value', args, argc,
 	    marshalling_params, retval, params)
@@ -232,8 +269,8 @@ function CallInfo:pre_call(...)
 
    -- Prepare return value.
    local retval = Value()
-   if self.ret then retval.type = self.ret.gtype end
-   if self.phantom then retval.type = self.phantom.gtype end
+   if self.ret then retval.gtype = self.ret.gtype end
+   if self.phantom then retval.gtype = self.phantom.gtype end
    return retval, params, marshalling_params
 end
 
